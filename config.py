@@ -43,6 +43,7 @@ class Config:
     GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID")
     CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET")
     REDIRECT_URI = os.getenv("REDIRECT_URI")
+    REDIS_URL = os.getenv("REDIS_URL")
 
     # Superior Ads central advertising API
     SUPERIOR_ADS_BASE_URL = os.getenv(

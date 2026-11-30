@@ -28,6 +28,17 @@ from flask import (
     abort,
 )
 
+from flask_sqlalchemy.pagination import Pagination
+from app.utils.pagination import CachedPagination
+
+from app.utils.cache_manager import (
+    get_cached_value,
+    versioned_cache_key,
+    invalidate_all_post_caches,
+    invalidate_user_dashboard,
+    invalidate_admin_dashboard,
+    invalidate_homepage_cache,
+)
 from flask_login import (
     login_user,
     logout_user,
@@ -1077,73 +1088,74 @@ def user_dashboard():
     delete_form = DeletePostForm()
     submit_form = SubmitPostForm()
 
-    page = request.args.get("page", 1, type=int)
-    q = request.args.get("q", "").strip()
-    status = request.args.get("status", "all")
-    per_page = 15
-
-    # Only retrieve the Post fields used by the dashboard.
-    query = (
-        Post.query
-        .options(
-            load_only(
-                Post.id,
-                Post.title,
-                Post.status,
-                Post.created_at,
-                Post.rejection_reason,
-                Post.resubmission_count,
-                Post.category_id,
-            ),
-
-            # Load category names without additional queries.
-            joinedload(Post.category).load_only(
-                Category.id,
-                Category.name,
-            ),
-
-            # Load labels efficiently for the mobile dashboard.
-            selectinload(Post.labels).load_only(
-                Label.id,
-                Label.name,
-            ),
+    page = max(request.args.get("page", 1, type=int), 1)
+    q = request.args.get("q", "").strip()[:150]
+    status = request.args.get("status", "all").lower()
+    
+    def load_dashboard_data():
+    
+        query = (
+            Post.query
+            .options(
+                load_only(
+                    Post.id,
+                    Post.title,
+                    Post.status,
+                    Post.created_at,
+                    Post.rejection_reason,
+                    Post.resubmission_count,
+                    Post.category_id,
+                ),
+                joinedload(Post.category).load_only(
+                    Category.id,
+                    Category.name,
+                ),
+                selectinload(Post.labels).load_only(
+                    Label.id,
+                    Label.name,
+                ),
+            )
+            .filter(Post.user_id == current_user.id)
         )
-        .filter(
-            Post.user_id == current_user.id
-        )
-    )
-
-    # ---------------------------
-    # SEARCH
-    # ---------------------------
-    if q:
-        query = query.filter(
-            Post.title.ilike(f"%{q}%")
-        )
-
-    # ---------------------------
-    # STATUS FILTER
-    # ---------------------------
-    if status == "draft":
-        query = query.filter(Post.status == "draft")
-
-    elif status == "rejected":
-        query = query.filter(Post.status == "rejected")
-
-    elif status == "published":
-        query = query.filter(Post.status == "published")
-
-    # ---------------------------
-    # PAGINATION
-    # ---------------------------
-    posts = (
-        query
-        .order_by(Post.created_at.desc())
-        .paginate(
-            page=max(page, 1),
-            per_page=per_page,
+    
+        if q:
+            query = query.filter(
+                Post.title.ilike(f"%{q}%")
+            )
+    
+        if status in ("draft", "rejected", "published"):
+            query = query.filter(Post.status == status)
+    
+        pagination = query.order_by(
+            Post.created_at.desc()
+        ).paginate(
+            page=page,
+            per_page=15,
             error_out=False,
         )
+    
+        return {
+            "items": pagination.items,
+            "total": pagination.total,
+        }
+    
+    
+    dashboard_data = get_cached_value(
+        versioned_cache_key(
+            f"user_dashboard:{current_user.id}:",
+            page,
+            q,
+            status,
+        ),
+        timeout=86400,
+        loader=load_dashboard_data,
+    )
+    
+    posts = CachedPagination(
+        items=dashboard_data["items"],
+        page=page,
+        per_page=15,
+        total=dashboard_data["total"],
     )
 
     return render_template(
@@ -1546,11 +1558,40 @@ def user_create_or_edit(id=None):
                 "Unable to save the draft. Please try again.",
                 "danger"
             )
-
             return redirect(
                 url_for("public.user_dashboard")
             )
+  
+        old_slug = post.slug if post else None
+        old_category_id = post.category_id if post else None
+        was_public = bool(
+            post
+            and post.is_published
+            and post.status == "published"
+        )
 
+        invalidate_user_dashboard(
+            current_user.id
+        )
+        
+        invalidate_admin_dashboard()
+        
+        if was_public:
+        
+            invalidate_all_post_caches(
+                post_slug=old_slug,
+                category_id=old_category_id,
+                user_id=current_user.id,
+            )
+        
+        elif post.is_published and post.status == "published":
+        
+            invalidate_all_post_caches(
+                post_slug=post.slug,
+                category_id=post.category_id,
+                user_id=current_user.id,
+            )
+  
         clear_public_content_cache()
 
         flash(
@@ -2061,16 +2102,30 @@ def upload_image_route():
 @public_bp.route("/post/<int:id>/delete", methods=["POST"])
 @login_required
 def delete_post(id):
+
     post = Post.query.get_or_404(id)
 
-    # Ownership check
     if post.user_id != current_user.id:
-        flash("You are not allowed to delete this post.", "danger")
+        flash(
+            "You are not allowed to delete this post.",
+            "danger"
+        )
         return redirect(url_for("public.user_dashboard"))
 
     form = DeletePostForm()
 
     if form.validate_on_submit():
+
+        # Capture information before deleting.
+        post_slug = post.slug
+        category_id = post.category_id
+        user_id = post.user_id
+
+        was_public = (
+            post.is_published
+            and post.status == "published"
+        )
+
         db.session.delete(post)
 
         if not safe_commit():
@@ -2079,11 +2134,24 @@ def delete_post(id):
                 "danger",
             )
         else:
+
+            invalidate_user_dashboard(user_id)
+            invalidate_admin_dashboard()
             clear_public_content_cache()
+
+            if was_public:
+                invalidate_all_post_caches(
+                    post_slug=post_slug,
+                    category_id=category_id,
+                    user_id=user_id,
+                )
+
             flash(
                 "Post deleted successfully.",
                 "success",
             )
+
+    return redirect(url_for("public.user_dashboard"))
 
 @public_bp.route("/login/google")
 def google_login():
@@ -2330,185 +2398,207 @@ def user_logout():
 
 @public_bp.route("/")
 def index():
+
     form = SubscribeForm()
 
     now = datetime.utcnow()
+
     one_day_ago = now - timedelta(days=1)
+
     fourteen_days_ago = now - timedelta(days=14)
+
     six_hours_ago = now - timedelta(hours=6)
 
-    # --------------------------------------------------
-    # REUSABLE ARTICLE FILTER
-    # --------------------------------------------------
     published_filter = (
         Post.is_published.is_(True),
         Post.status == "published",
     )
 
-    # --------------------------------------------------
-    # 1. LATEST POSTS
-    # Only retrieve fields needed by homepage cards.
-    # --------------------------------------------------
-    latest_posts = (
-        Post.query
-        .options(
-            load_only(
-                Post.id,
-                Post.title,
-                Post.slug,
-                Post.featured_image,
-                Post.created_at,
+    # ==================================================
+    # HOMEPAGE CONTENT LOADER
+    # ==================================================
+
+    def load_homepage_content():
+
+        # ----------------------------------------------
+        # 1. LATEST POSTS
+        # ----------------------------------------------
+
+        latest_posts = (
+            Post.query
+            .options(
+                load_only(
+                    Post.id,
+                    Post.title,
+                    Post.slug,
+                    Post.featured_image,
+                    Post.created_at,
+                )
+            )
+            .filter(
+                *published_filter,
+                Post.created_at >= one_day_ago,
+            )
+            .order_by(
+                Post.created_at.desc()
+            )
+            .limit(3)
+            .all()
+        )
+
+        latest_ids = [
+            post.id
+            for post in latest_posts
+        ]
+
+        # ----------------------------------------------
+        # 2. POPULAR POSTS
+        # ----------------------------------------------
+
+        eligible_posts = (
+            db.session.query(Post.id)
+            .filter(
+                *published_filter,
+                Post.created_at >= one_day_ago,
+            )
+            .subquery()
+        )
+
+        comment_counts = (
+            db.session.query(
+                Comment.post_id.label("post_id"),
+                func.count(
+                    Comment.id
+                ).label("comment_count"),
+            )
+            .join(
+                eligible_posts,
+                eligible_posts.c.id == Comment.post_id,
+            )
+            .group_by(
+                Comment.post_id
+            )
+            .subquery()
+        )
+
+        popularity_score = (
+            func.coalesce(Post.views, 0)
+            + func.coalesce(Post.like_count, 0)
+            + func.coalesce(
+                comment_counts.c.comment_count,
+                0,
             )
         )
-        .filter(
-            *published_filter,
-            Post.created_at >= one_day_ago,
-        )
-        .order_by(Post.created_at.desc())
-        .limit(3)
-        .all()
-    )
 
-    latest_ids = [post.id for post in latest_posts]
-
-    # --------------------------------------------------
-    # 2. POPULAR POSTS
-    # Aggregate comments inside PostgreSQL.
-    # --------------------------------------------------
-    eligible_posts = (
-        db.session.query(Post.id)
-        .filter(
-            *published_filter,
-            Post.created_at >= one_day_ago,
-        )
-        .subquery()
-    )
-
-    comment_counts = (
-        db.session.query(
-            Comment.post_id.label("post_id"),
-            func.count(Comment.id).label("comment_count"),
-        )
-        .join(
-            eligible_posts,
-            eligible_posts.c.id == Comment.post_id,
-        )
-        .group_by(Comment.post_id)
-        .subquery()
-    )
-
-    popularity_score = (
-        func.coalesce(Post.views, 0)
-        + func.coalesce(Post.like_count, 0)
-        + func.coalesce(comment_counts.c.comment_count, 0)
-    )
-
-    popular_query = (
-        db.session.query(Post)
-        .outerjoin(
-            comment_counts,
-            Post.id == comment_counts.c.post_id,
-        )
-        .options(
-            load_only(
-                Post.id,
-                Post.title,
-                Post.slug,
-                Post.featured_image,
-                Post.created_at,
-                Post.views,
-                Post.like_count,
+        popular_query = (
+            db.session.query(Post)
+            .outerjoin(
+                comment_counts,
+                Post.id == comment_counts.c.post_id,
+            )
+            .options(
+                load_only(
+                    Post.id,
+                    Post.title,
+                    Post.slug,
+                    Post.featured_image,
+                    Post.created_at,
+                    Post.views,
+                    Post.like_count,
+                )
+            )
+            .filter(
+                *published_filter,
+                Post.created_at >= one_day_ago,
             )
         )
-        .filter(
-            *published_filter,
-            Post.created_at >= one_day_ago,
-        )
-    )
 
-    if latest_ids:
-        popular_query = popular_query.filter(
-            ~Post.id.in_(latest_ids)
-        )
+        if latest_ids:
 
-    popular_posts = (
-        popular_query
-        .order_by(
-            popularity_score.desc(),
-            Post.created_at.desc(),
-        )
-        .limit(3)
-        .all()
-    )
+            popular_query = popular_query.filter(
+                ~Post.id.in_(latest_ids)
+            )
 
-    popular_ids = [post.id for post in popular_posts]
-
-    # --------------------------------------------------
-    # 3. OTHER RECENT POSTS
-    # Retrieve only fields used by the More News section.
-    #
-    # Eager-load labels, tags and authors to prevent
-    # unnecessary individual relationship queries.
-    # --------------------------------------------------
-    excluded_ids = latest_ids + popular_ids
-
-    posts_query = (
-        Post.query
-        .options(
-            load_only(
-                Post.id,
-                Post.title,
-                Post.slug,
-                Post.featured_image,
-                Post.created_at,
-                Post.read_time,
-                Post.user_id,
-            ),
-
-            joinedload(Post.author).load_only(
-                User.id,
-                User.username,
-            ),
-
-            selectinload(Post.labels).load_only(
-                Label.id,
-                Label.name,
-            ),
-
-            selectinload(Post.tags).load_only(
-                Tag.id,
-                Tag.name,
-                Tag.slug,
-            ),
-        )
-        .filter(
-            *published_filter,
-            Post.created_at >= fourteen_days_ago,
-        )
-    )
-
-    if excluded_ids:
-        posts_query = posts_query.filter(
-            ~Post.id.in_(excluded_ids)
+        popular_posts = (
+            popular_query
+            .order_by(
+                popularity_score.desc(),
+                Post.created_at.desc(),
+            )
+            .limit(3)
+            .all()
         )
 
-    posts = (
-        posts_query
-        .order_by(Post.created_at.desc())
-        .limit(50)
-        .all()
-    )
+        popular_ids = [
+            post.id
+            for post in popular_posts
+        ]
 
-    # --------------------------------------------------
-    # 4. CATEGORY SECTIONS
-    #
-    # Use ROW_NUMBER() to retrieve only the latest
-    # three articles per category inside PostgreSQL.
-    #
-    # Previously, Python retrieved every recent article
-    # and discarded everything beyond three per category.
-    # --------------------------------------------------
-    def load_homepage_categories():
+        # ----------------------------------------------
+        # 3. OTHER RECENT POSTS
+        # ----------------------------------------------
+
+        excluded_ids = latest_ids + popular_ids
+
+        posts_query = (
+            Post.query
+            .options(
+                load_only(
+                    Post.id,
+                    Post.title,
+                    Post.slug,
+                    Post.featured_image,
+                    Post.created_at,
+                    Post.read_time,
+                    Post.user_id,
+                ),
+
+                joinedload(
+                    Post.author
+                ).load_only(
+                    User.id,
+                    User.username,
+                ),
+
+                selectinload(
+                    Post.labels
+                ).load_only(
+                    Label.id,
+                    Label.name,
+                ),
+
+                selectinload(
+                    Post.tags
+                ).load_only(
+                    Tag.id,
+                    Tag.name,
+                    Tag.slug,
+                ),
+            )
+            .filter(
+                *published_filter,
+                Post.created_at >= fourteen_days_ago,
+            )
+        )
+
+        if excluded_ids:
+
+            posts_query = posts_query.filter(
+                ~Post.id.in_(excluded_ids)
+            )
+
+        posts = (
+            posts_query
+            .order_by(
+                Post.created_at.desc()
+            )
+            .limit(50)
+            .all()
+        )
+
+        # ----------------------------------------------
+        # 4. CATEGORY SECTIONS
+        # ----------------------------------------------
 
         categories = (
             Category.query
@@ -2519,7 +2609,9 @@ def index():
                     Category.slug,
                 )
             )
-            .order_by(Category.name)
+            .order_by(
+                Category.name
+            )
             .all()
         )
 
@@ -2527,6 +2619,7 @@ def index():
             db.session.query(
                 Post.id.label("post_id"),
                 Post.category_id.label("category_id"),
+
                 func.row_number()
                 .over(
                     partition_by=Post.category_id,
@@ -2571,58 +2664,35 @@ def index():
         grouped = defaultdict(list)
 
         for post in recent_category_posts:
+
             grouped[post.category_id].append(post)
 
-        result = OrderedDict()
+        today_categories = []
 
         for category in categories:
-            category_posts = grouped.get(category.id, [])
+
+            category_posts = grouped.get(
+                category.id,
+                [],
+            )
 
             if category_posts:
-                result[category] = category_posts
 
-        return result
+                today_categories.append({
+                    "category": category,
+                    "posts": category_posts,
+                })
 
-    today_categories = get_cached_value(
-        "public_homepage_categories",
-        timeout=60,
-        loader=load_homepage_categories,
-    )
+        # ----------------------------------------------
+        # 5. POPULAR TAGS
+        # ----------------------------------------------
 
-    # --------------------------------------------------
-    # 5. BREAKING NEWS
-    # Only retrieve fields displayed in the ticker.
-    # --------------------------------------------------
-    breaking_posts = (
-        Post.query
-        .join(Post.labels)
-        .options(
-            load_only(
-                Post.id,
-                Post.title,
-                Post.slug,
-            )
-        )
-        .filter(
-            Label.name.ilike("%breaking%"),
-            *published_filter,
-            Post.published_at >= six_hours_ago,
-        )
-        .order_by(Post.published_at.desc())
-        .limit(5)
-        .all()
-    )
-
-    # --------------------------------------------------
-    # 6. POPULAR TAGS
-    # Only retrieve tag information needed by templates.
-    # --------------------------------------------------
-    def load_popular_tags():
-
-        return (
+        popular_tag_rows = (
             db.session.query(
                 Tag,
-                func.count(Post.id).label("post_count"),
+                func.count(
+                    Post.id
+                ).label("post_count"),
             )
             .join(
                 post_tags,
@@ -2642,7 +2712,9 @@ def index():
             .filter(
                 *published_filter,
             )
-            .group_by(Tag.id)
+            .group_by(
+                Tag.id
+            )
             .order_by(
                 func.count(Post.id).desc(),
                 Tag.id.asc(),
@@ -2651,21 +2723,85 @@ def index():
             .all()
         )
 
-    popular_tag_rows = get_cached_value(
-        "public_popular_tags",
-        timeout=300,
-        loader=load_popular_tags,
+        popular_tags = [
+            tag
+            for tag, post_count in popular_tag_rows
+        ]
+
+        return {
+            "latest_posts": latest_posts,
+            "popular_posts": popular_posts,
+            "posts": posts,
+            "today_categories": today_categories,
+            "popular_tags": popular_tags,
+        }
+
+    # ==================================================
+    # RETRIEVE CACHED HOMEPAGE CONTENT
+    # ==================================================
+
+    homepage_data = get_cached_value(
+        versioned_cache_key(
+            "homepage",
+            "content",
+        ),
+        timeout=86400,
+        loader=load_homepage_content,
     )
 
-    popular_tags = [
-        tag
-        for tag, post_count in popular_tag_rows
-    ]
+    latest_posts = homepage_data["latest_posts"]
 
-    # --------------------------------------------------
+    popular_posts = homepage_data["popular_posts"]
+
+    posts = homepage_data["posts"]
+
+    today_categories = homepage_data["today_categories"]
+
+    popular_tags = homepage_data["popular_tags"]
+
+    # ==================================================
+    # 6. BREAKING NEWS
+    # Separate five-minute cache.
+    # ==================================================
+
+    def load_breaking_posts():
+
+        return (
+            Post.query
+            .join(Post.labels)
+            .options(
+                load_only(
+                    Post.id,
+                    Post.title,
+                    Post.slug,
+                )
+            )
+            .filter(
+                Label.name.ilike("%breaking%"),
+                *published_filter,
+                Post.published_at >= six_hours_ago,
+            )
+            .order_by(
+                Post.published_at.desc()
+            )
+            .limit(5)
+            .all()
+        )
+
+    breaking_posts = get_cached_value(
+        versioned_cache_key(
+            "global_navigation",
+            "breaking_posts",
+        ),
+        timeout=300,
+        loader=load_breaking_posts,
+    )
+
+    # ==================================================
     # 7. SUPERIOR ADS
-    # Keep existing request-specific ad tracking.
-    # --------------------------------------------------
+    # Always retrieve outside cache.
+    # ==================================================
+
     homepage_banner_ad = get_superior_ad(
         placement="homepage_banner",
     )
@@ -2675,9 +2811,11 @@ def index():
     )
 
     homepage_banner_context = None
+
     sidebar_context = None
 
     if homepage_banner_ad:
+
         homepage_banner_context = make_ad_tracking_context(
             homepage_banner_ad,
             publisher="superior-news",
@@ -2685,15 +2823,17 @@ def index():
         )
 
     if sidebar_ad:
+
         sidebar_context = make_ad_tracking_context(
             sidebar_ad,
             publisher="superior-news",
             placement="sidebar",
         )
 
-    # --------------------------------------------------
-    # 8. RENDER HOMEPAGE
-    # --------------------------------------------------
+    # ==================================================
+    # 8. RENDER
+    # ==================================================
+
     return render_template(
         "homepage.html",
         posts=posts,
@@ -2710,115 +2850,118 @@ def index():
         form=form,
     )
 
-@public_bp.route("/post/<slug>", endpoint="post_detail")
+@public_bp.route(
+    "/post/<slug>",
+    endpoint="post_detail",
+)
 def post_detail(slug):
 
-    # ---------------------------
-    # VALIDATE SLUG
-    # ---------------------------
-    if not slug or slug.lower() in {"none", "null", "undefined"}:
+    # ==================================================
+    # 1. VALIDATE SLUG
+    # ==================================================
+
+    if not slug or slug.lower() in {
+        "none",
+        "null",
+        "undefined",
+    }:
+
         current_app.logger.warning(
-            "Invalid article slug requested: %r | Referer: %r",
+            "Invalid article slug requested: %r",
             slug,
-            request.referrer,
         )
+
         abort(404)
 
     now = datetime.utcnow()
+
     two_days_ago = now - timedelta(days=2)
 
     form = SubscribeForm()
 
-    # ---------------------------
-    # LOAD MAIN ARTICLE
-    # ---------------------------
-    post = (
-        Post.query
-        .options(
-            load_only(
-                Post.id,
-                Post.title,
-                Post.slug,
-                Post.content,
-                Post.user_id,
-                Post.category_id,
-                Post.views,
-                Post.featured_image,
-                Post.created_at,
-                Post.tribe_url,
-                Post.tribe_title,
-                Post.tribe_description,
-                Post.tribe_button_text,
-            ),
+    # ==================================================
+    # 2. CACHE MAIN ARTICLE
+    # Comments are deliberately excluded.
+    # ==================================================
 
-            # Author name
-            joinedload(Post.author).load_only(
-                User.id,
-                User.username,
-            ),
+    def load_article():
 
-            # Category name
-            joinedload(Post.category).load_only(
-                Category.id,
-                Category.name,
-            ),
-
-            # Article tags
-            selectinload(Post.tags).load_only(
-                Tag.id,
-                Tag.name,
-            ),
-
-            # Comments, comment users, replies and reply users
-            selectinload(Post.comments).options(
+        return (
+            Post.query
+            .options(
                 load_only(
-                    Comment.id,
-                    Comment.user_id,
-                    Comment.content,
-                    Comment.created_at,
+                    Post.id,
+                    Post.title,
+                    Post.slug,
+                    Post.content,
+                    Post.user_id,
+                    Post.category_id,
+                    Post.views,
+                    Post.featured_image,
+                    Post.created_at,
+                    Post.tribe_url,
+                    Post.tribe_title,
+                    Post.tribe_description,
+                    Post.tribe_button_text,
                 ),
-            
-                joinedload(Comment.user).load_only(
+
+                joinedload(
+                    Post.author
+                ).load_only(
                     User.id,
                     User.username,
                 ),
-            
-                selectinload(Comment.replies).options(
-                    load_only(
-                        Reply.id,
-                        Reply.user_id,
-                        Reply.comment_id,
-                        Reply.content,
-                        Reply.created_at,
-                    ),
-            
-                    joinedload(Reply.user).load_only(
-                        User.id,
-                        User.username,
-                    ),
+
+                joinedload(
+                    Post.category
+                ).load_only(
+                    Category.id,
+                    Category.name,
                 ),
-            ),
+
+                selectinload(
+                    Post.tags
+                ).load_only(
+                    Tag.id,
+                    Tag.name,
+                ),
+            )
+            .filter(
+                Post.slug == slug,
+                Post.is_published.is_(True),
+                Post.status == "published",
+            )
+            .first_or_404()
         )
-        .filter(
-            Post.slug == slug,
-            Post.is_published.is_(True),
-            Post.status == "published",
-        )
-        .first_or_404()
+
+    post = get_cached_value(
+        versioned_cache_key(
+            "post",
+            slug,
+        ),
+        timeout=86400,
+        loader=load_article,
     )
 
-    # ---------------------------
-    # VIEW COUNT
-    # ---------------------------
+    # ==================================================
+    # 3. VIEW TRACKING
+    # Always execute outside the cache.
+    # ==================================================
+
     session_id = session.get("session_id")
 
     if not session_id:
+
         session_id = str(uuid.uuid4())
+
         session["session_id"] = session_id
 
     ip_address = request.remote_addr
 
-    view_cutoff = datetime.now(UTC) - timedelta(hours=24)
+    view_cutoff = (
+        datetime.now(UTC)
+        - timedelta(hours=24)
+    )
 
     already_viewed = (
         db.session.query(PageView.id)
@@ -2832,11 +2975,13 @@ def post_detail(slug):
 
     if not already_viewed:
 
-        post.views = (post.views or 0) + 1
-
         db.session.add(
             PageView(
-                user_id=getattr(current_user, "id", None),
+                user_id=getattr(
+                    current_user,
+                    "id",
+                    None,
+                ),
                 session_id=session_id,
                 path=f"/post/{slug}",
                 ip_address=ip_address,
@@ -2844,65 +2989,178 @@ def post_detail(slug):
             )
         )
 
+        # Atomic database increment.
+        db.session.query(Post).filter(
+            Post.id == post.id
+        ).update(
+            {
+                Post.views: func.coalesce(
+                    Post.views,
+                    0,
+                ) + 1
+            },
+            synchronize_session=False,
+        )
+
         safe_commit()
 
-    # ---------------------------
-    # RELATED + TRENDING STORIES
-    # ---------------------------
-    related_posts = (
-        Post.query
+    # Retrieve the current view count independently
+    # of the cached article.
+
+    live_views = db.session.query(
+        Post.views
+    ).filter(
+        Post.id == post.id
+    ).scalar()
+
+    post.views = live_views or 0
+
+    # ==================================================
+    # 4. COMMENTS AND REPLIES
+    # NEVER CACHE THESE.
+    # ==================================================
+
+    comments = (
+        Comment.query
         .options(
             load_only(
-                Post.id,
-                Post.title,
-                Post.slug,
-                Post.featured_image,
-                Post.created_at,
-                Post.views,
-            )
+                Comment.id,
+                Comment.post_id,
+                Comment.user_id,
+                Comment.content,
+                Comment.created_at,
+            ),
+
+            joinedload(
+                Comment.user
+            ).load_only(
+                User.id,
+                User.username,
+            ),
+
+            selectinload(
+                Comment.replies
+            ).options(
+
+                load_only(
+                    Reply.id,
+                    Reply.user_id,
+                    Reply.comment_id,
+                    Reply.content,
+                    Reply.created_at,
+                ),
+
+                joinedload(
+                    Reply.user
+                ).load_only(
+                    User.id,
+                    User.username,
+                ),
+            ),
         )
         .filter(
-            Post.is_published.is_(True),
-            Post.status == "published",
-            Post.category_id == post.category_id,
-            Post.id != post.id,
-            Post.published_at >= two_days_ago,
-            Post.slug.isnot(None),
-            Post.slug != "",
+            Comment.post_id == post.id,
         )
         .order_by(
-            desc(
-                func.coalesce(Post.views, 0)
-                + func.coalesce(Post.like_count, 0)
-                + func.coalesce(Post.related_clicks, 0)
-            )
+            Comment.created_at.desc()
         )
-        .limit(5)
         .all()
     )
 
-    # ---------------------------
-    # RELATED SECTION TITLE
-    # ---------------------------
-    if related_posts and (related_posts[0].views or 0) >= 1000:
-        section_title = "Trending in This Category"
-    else:
-        section_title = "Related Stories"
+    # ==================================================
+    # 5. RELATED STORIES
+    # Separate cache from the main article.
+    # ==================================================
 
-    # ---------------------------
-    # ARTICLE CONTENT
-    # ---------------------------
-    content_html = inject_inpost_content(
-        post.content,
-        category=post.category.name if post.category else None,
+    def load_related_posts():
+
+        return (
+            Post.query
+            .options(
+                load_only(
+                    Post.id,
+                    Post.title,
+                    Post.slug,
+                    Post.featured_image,
+                    Post.created_at,
+                    Post.views,
+                )
+            )
+            .filter(
+                Post.is_published.is_(True),
+                Post.status == "published",
+                Post.category_id == post.category_id,
+                Post.id != post.id,
+                Post.published_at >= two_days_ago,
+                Post.slug.isnot(None),
+                Post.slug != "",
+            )
+            .order_by(
+                desc(
+                    func.coalesce(
+                        Post.views,
+                        0,
+                    )
+                    + func.coalesce(
+                        Post.like_count,
+                        0,
+                    )
+                    + func.coalesce(
+                        Post.related_clicks,
+                        0,
+                    )
+                )
+            )
+            .limit(5)
+            .all()
+        )
+
+    related_posts = get_cached_value(
+        versioned_cache_key(
+            "post",
+            slug,
+            "related",
+        ),
+        timeout=86400,
+        loader=load_related_posts,
     )
 
-    # ---------------------------
-    # RENDER
-    # ---------------------------
+    # ==================================================
+    # 6. RELATED SECTION TITLE
+    # ==================================================
+
+    if (
+        related_posts
+        and (related_posts[0].views or 0) >= 1000
+    ):
+
+        section_title = "Trending in This Category"
+
+    else:
+
+        section_title = "Related Stories"
+
+    # ==================================================
+    # 7. ARTICLE CONTENT
+    # ==================================================
+
+    content_html = inject_inpost_content(
+        post.content,
+        category=(
+            post.category.name
+            if post.category
+            else None
+        ),
+    )
+
+    # ==================================================
+    # 8. RENDER
+    # ==================================================
+
     return render_template(
         "post.html",
         post=post,
+        comments=comments,
         content_html=content_html,
         related_posts=related_posts,
         form=form,
@@ -2927,8 +3185,14 @@ def add_comment(slug):
     content = request.form['content']
     comment = Comment(content=content, user_id=current_user.id, post_id=post.id)
     db.session.add(comment)
-    if not safe_commit():
-        print("Failed to add comment")
+    if safe_commit():
+
+        invalidate_homepage_cache()
+    
+        flash(
+            "Comment submitted successfully.",
+            "success",
+        )
 
     # Check if AJAX request
     if request.headers.get("X-Requested-With") == "XMLHttpRequest":
@@ -2950,8 +3214,14 @@ def add_reply(comment_id):
     content = request.form['content']
     reply = Reply(content=content, user_id=current_user.id, comment_id=comment.id)
     db.session.add(reply)
-    if not safe_commit():
-        print("Failed to add reply")
+    if safe_commit():
+
+        invalidate_homepage_cache()
+    
+        flash(
+            "Reply submitted successfully.",
+            "success",
+        )
     return jsonify({
         "username": current_user.username,
         "content": reply.content,
@@ -3172,44 +3442,69 @@ def category(slug):
     # --------------------------------------------------
     # 1. CATEGORY ARTICLE PAGINATION
     # --------------------------------------------------
-    posts = (
-        Post.query
-        .options(
-            load_only(
-                Post.id,
-                Post.slug,
-                Post.title,
-                Post.category_id,
-                Post.user_id,
-                Post.featured_image,
-                Post.created_at,
-                Post.read_time,
-            ),
-            joinedload(Post.author).load_only(
-                User.id,
-                User.username,
-            ),
-            selectinload(Post.tags).load_only(
-                Tag.id,
-                Tag.name,
-                Tag.slug,
-            ),
-            selectinload(Post.labels).load_only(
-                Label.id,
-                Label.name,
-            ),
+    
+    def load_category_posts():
+    
+        pagination = (
+            Post.query
+            .options(
+                load_only(
+                    Post.id,
+                    Post.slug,
+                    Post.title,
+                    Post.category_id,
+                    Post.user_id,
+                    Post.featured_image,
+                    Post.created_at,
+                    Post.read_time,
+                ),
+                joinedload(Post.author).load_only(
+                    User.id,
+                    User.username,
+                ),
+                selectinload(Post.tags).load_only(
+                    Tag.id,
+                    Tag.name,
+                    Tag.slug,
+                ),
+                selectinload(Post.labels).load_only(
+                    Label.id,
+                    Label.name,
+                ),
+            )
+            .filter(
+                Post.category_id == category.id,
+                Post.is_published.is_(True),
+                Post.status == "published",
+            )
+            .order_by(Post.created_at.desc())
+            .paginate(
+                page=page,
+                per_page=15,
+                error_out=False,
+            )
         )
-        .filter(
-            Post.category_id == category.id,
-            Post.is_published.is_(True),
-            Post.status == "published",
-        )
-        .order_by(Post.created_at.desc())
-        .paginate(
-            page=page,
-            per_page=15,
-            error_out=False,
-        )
+    
+        return {
+            "items": pagination.items,
+            "total": pagination.total,
+        }
+  
+    category_data = get_cached_value(
+        versioned_cache_key(
+            "category",
+            category.id,
+            page,
+        ),
+        timeout=86400,
+        loader=load_category_posts,
+    )
+
+    posts = CachedPagination(
+        items=category_data["items"],
+        page=page,
+        per_page=15,
+        total=category_data["total"],
     )
 
     # --------------------------------------------------
@@ -3299,7 +3594,7 @@ def category(slug):
 
     trending_ids = get_cached_value(
         trending_cache_key,
-        timeout=60,
+        timeout=86400,
         loader=load_trending_post_ids,
     )
 

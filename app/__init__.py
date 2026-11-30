@@ -14,6 +14,13 @@ from app.models import AppSettings, Category, Post, PageView, User
 from app.forms import UserLoginForm
 import os, pytz
 from app.utils.db_helpers import safe_commit
+from app.utils.cache_manager import (
+    init_cache,
+    should_update_last_seen,
+    should_record_page_view,
+    get_nav_categories,
+    get_breaking_post,
+)
 from app.utils.AdService import get_active_ads
 from app.forms import SubscribeForm
 from datetime import datetime, UTC, date
@@ -28,17 +35,12 @@ def create_app():
     database_url = os.getenv("DATABASE_URL", "sqlite:///blog.db")
     app.config["SQLALCHEMY_DATABASE_URI"] = database_url
     app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024  # 16 MB
-  
-    app.config.update(
-      CACHE_TYPE="SimpleCache",
-      CACHE_DEFAULT_TIMEOUT=300
-    )
 
     db.init_app(app)
     login_manager.init_app(app)
     migrate.init_app(app, db)
     csrf.init_app(app)
-    cache.init_app(app) 
+    init_cache(app)
     mail.init_app(app)
 
     app.register_blueprint(public_bp)
@@ -73,10 +75,15 @@ def create_app():
         nav_categories = []
         breaking_post = None
         try:
-            nav_categories = Category.query.order_by(Category.name).all()
-            breaking_post = Post.query.filter_by(
-                is_published=True
-            ).order_by(Post.created_at.desc()).first()
+            nav_categories = get_nav_categories(
+                lambda: Category.query.order_by(Category.name).all()
+            )
+  
+            breaking_post = get_breaking_post(
+                lambda: Post.query.filter_by(
+                    is_published=True
+                ).order_by(Post.created_at.desc()).first()
+            )
         except Exception:
             pass  # Will return empty list / None if tables not ready
 
@@ -118,31 +125,53 @@ def create_app():
 
     @app.before_request
     def update_last_seen():
-        if current_user.is_authenticated:
+        if current_user.is_authenticated and should_update_last_seen():
             current_user.last_seen = datetime.now(UTC)
             safe_commit()
-    
+
     @app.context_processor
     def inject_ads():
         return dict(get_active_ads=get_active_ads)
-    
+
     @app.before_request
     def track_page_view():
-        if request.endpoint in ("static",):
+        # Do not track static files.
+        if request.endpoint == "static" or request.path == "/sw.js":
             return
     
+        # Get or create a session ID.
         session_id = session.get("sid")
-        if not session_id:
-            session["sid"] = session_id = str(uuid4())
     
-        view = PageView(
-            user_id=current_user.id if current_user.is_authenticated else None,
+        if not session_id:
+            session_id = str(uuid4())
+            session["sid"] = session_id
+    
+        # Prevent duplicate records for the same session and path
+        # within the 24-hour cache period.
+        if not should_record_page_view(
             session_id=session_id,
             path=request.path,
-            ip_address=request.remote_addr
-        )
-        db.session.add(view)
-        safe_commit()
+        ):
+            return
+    
+        try:
+            view = PageView(
+                user_id=(
+                    current_user.id
+                    if current_user.is_authenticated
+                    else None
+                ),
+                session_id=session_id,
+                path=request.path,
+                ip_address=request.remote_addr,
+            )
+    
+            db.session.add(view)
+            safe_commit()
+    
+        except Exception:
+            db.session.rollback()
+            app.logger.exception("Failed to record page view.")
 
     @app.before_request
     def reset_daily_tokens():

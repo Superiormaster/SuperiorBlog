@@ -6,9 +6,16 @@ from flask_login import (
     login_user, logout_user,
     login_required, current_user
 )
+from app.utils.pagination import CachedPagination
 from app.extensions import cache
 from markupsafe import escape, Markup
 from sqlalchemy import or_, func, cast, Integer
+from flask_sqlalchemy.pagination import Pagination
+
+from app.utils.cache_manager import (
+    get_cached_value,
+    versioned_cache_key,
+)
 from app.utils.db_helpers import safe_commit
 from app.utils.cloudinary_helper import upload_image_file, allowed_file
 from app.utils.email import send_email
@@ -92,38 +99,10 @@ def dashboard():
         return redirect(url_for("public.user_login"))
 
     page = max(request.args.get("page", 1, type=int), 1)
-
     query_text = request.args.get("q", "").strip()[:150]
 
     status = request.args.get("status", "all").lower()
 
-    # Retrieve only columns used by the dashboard template.
-    query = (
-        Post.query
-        .options(
-            load_only(
-                Post.id,
-                Post.title,
-                Post.status,
-                Post.created_at,
-                Post.rejection_reason,
-                Post.category_id,
-            ),
-
-            joinedload(Post.category).load_only(
-                Category.id,
-                Category.name,
-            ),
-        )
-    )
-
-    # Search by title.
-    if query_text:
-        query = query.filter(
-            Post.title.ilike(f"%{query_text}%")
-        )
-
-    # Supported post statuses.
     allowed_statuses = {
         "published",
         "draft",
@@ -133,21 +112,67 @@ def dashboard():
         "scheduled",
     }
 
-    if status in allowed_statuses:
-        query = query.filter(
-            Post.status == status
-        )
-    else:
+    # Normalize status BEFORE defining the loader.
+    if status not in allowed_statuses:
         status = "all"
 
-    posts = (
-        query
-        .order_by(Post.created_at.desc())
-        .paginate(
+    def load_admin_dashboard():
+
+        query = (
+            Post.query
+            .options(
+                load_only(
+                    Post.id,
+                    Post.title,
+                    Post.status,
+                    Post.created_at,
+                    Post.rejection_reason,
+                    Post.category_id,
+                ),
+                joinedload(Post.category).load_only(
+                    Category.id,
+                    Category.name,
+                ),
+            )
+        )
+
+        if query_text:
+            query = query.filter(
+                Post.title.ilike(f"%{query_text}%")
+            )
+
+        if status != "all":
+            query = query.filter(Post.status == status)
+
+        pagination = query.order_by(
+            Post.created_at.desc()
+        ).paginate(
             page=page,
             per_page=10,
             error_out=False,
         )
+
+        return {
+            "items": pagination.items,
+            "total": pagination.total,
+        }
+
+    admin_data = get_cached_value(
+        versioned_cache_key(
+            "admin_dashboard",
+            page,
+            query_text,
+            status,
+        ),
+        timeout=86400,
+        loader=load_admin_dashboard,
+    )
+
+    posts = CachedPagination(
+        items=admin_data["items"],
+        page=page,
+        per_page=10,
+        total=admin_data["total"],
     )
 
     return render_template(

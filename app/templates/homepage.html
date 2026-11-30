@@ -357,7 +357,10 @@
            10. CATEGORY NEWS SECTIONS
            ================================================= #}
 
-        {% for category, category_posts in category_sections.items() %}
+        {% for section in category_sections %}
+
+        {% set category = section.category %}
+        {% set category_posts = section.posts %}
 
         <section
             class="mb-10 border-t border-gray-200 pt-6 dark:border-gray-700"
