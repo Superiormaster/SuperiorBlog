@@ -1142,7 +1142,7 @@ def user_dashboard():
     
     dashboard_data = get_cached_value(
         versioned_cache_key(
-            f"user_dashboard:{current_user.id}:",
+            f"user_dashboard:{current_user.id}",
             page,
             q,
             status,
