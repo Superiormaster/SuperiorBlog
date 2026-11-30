@@ -1808,17 +1808,24 @@ def save_draft():
         if not safe_commit():
 
             db.session.rollback()
-
+        
             current_app.logger.error(
                 "Draft save transaction failed for user %s",
                 current_user.id,
             )
-
+        
             return jsonify({
                 "status": "error",
                 "message": "Failed to save draft.",
             }), 500
-
+        
+        # Invalidate the author's dashboard.
+        invalidate_user_dashboard(current_user.id)
+        
+        # Draft changes may affect admin dashboard statistics.
+        invalidate_admin_dashboard()
+        
+        # Preserve existing public cache invalidation.
         clear_public_content_cache()
 
         return jsonify({
@@ -2020,16 +2027,22 @@ def submit_user_post(id):
 
         # Commit changes.
         if not safe_commit():
+            db.session.rollback()
+        
             flash(
                 "Unable to submit your post. Please try again.",
                 "danger"
             )
-
+        
             return redirect(
                 url_for("public.user_dashboard")
             )
-
-        clear_public_content_cache()
+        
+        # Invalidate the author's dashboard.
+        invalidate_user_dashboard(current_user.id)
+        
+        # Update admin dashboard statistics.
+        invalidate_admin_dashboard()
 
         if status == "rejected":
 

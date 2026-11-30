@@ -15,6 +15,9 @@ from flask_sqlalchemy.pagination import Pagination
 from app.utils.cache_manager import (
     get_cached_value,
     versioned_cache_key,
+    invalidate_user_dashboard,
+    invalidate_admin_dashboard,
+    invalidate_all_post_caches,
 )
 from app.utils.db_helpers import safe_commit
 from app.utils.cloudinary_helper import upload_image_file, allowed_file
@@ -356,24 +359,62 @@ def update_post_tribe(id):
 @login_required
 @csrf.exempt
 def approve_post(id):
+
     if not current_user.is_admin:
         flash("Access denied", "danger")
         return redirect(url_for("public.user_login"))
-  
+
     post = Post.query.get_or_404(id)
+
+    # Capture ownership and cache information before committing.
+    author_id = post.user_id
+    post_slug = post.slug
+    category_id = post.category_id
 
     post.status = "published"
     post.is_published = True
     post.rejection_reason = None
-    post.published_at = datetime.utcnow()
+    post.published_at = datetime.now(UTC)
     post.is_locked = True
 
     if not safe_commit():
-        print("Failed to approve post")
+
+        db.session.rollback()
+
+        current_app.logger.error(
+            "Failed to approve post %s",
+            id,
+        )
+
+        flash(
+            "Failed to approve post.",
+            "danger"
+        )
+
+        return redirect(
+            request.referrer or url_for("admin.dashboard")
+        )
+
+    # Invalidate the author's dashboard.
+    invalidate_user_dashboard(author_id)
+
+    # Invalidate admin dashboard.
+    invalidate_admin_dashboard()
+
+    # Invalidate all affected public content caches.
+    invalidate_all_post_caches(
+        post_slug=post_slug,
+        category_id=category_id,
+        user_id=author_id,
+    )
+
     flash("Post approved!", "success")
 
-    # redirect based on where request came from
-    next_page = request.referrer or url_for("admin.dashboard")
+    next_page = (
+        request.referrer
+        or url_for("admin.dashboard")
+    )
+
     return redirect(next_page)
 
 @admin_bp.route("/post/<int:id>/reject", methods=["POST"])
@@ -381,24 +422,60 @@ def approve_post(id):
 @login_required
 @csrf.exempt
 def reject_post(id):
+
     if not current_user.is_admin:
         flash("Access denied", "danger")
         return redirect(url_for("public.user_login"))
-  
+
     post = Post.query.get_or_404(id)
-    reason = request.form.get("reason", "No reason provided")
+
+    author_id = post.user_id
+
+    reason = request.form.get(
+        "reason",
+        "No reason provided"
+    )
 
     post.status = "rejected"
     post.is_published = False
     post.rejection_reason = reason
 
-    post.author.rejected_posts = (post.author.rejected_posts or 0) + 1
+    if post.author:
+        post.author.rejected_posts = (
+            post.author.rejected_posts or 0
+        ) + 1
 
     if not safe_commit():
-        print("Failed to reject post")
-    flash("Post rejected!", "danger")
 
-    next_page = request.referrer or url_for("admin.dashboard")
+        db.session.rollback()
+
+        current_app.logger.error(
+            "Failed to reject post %s",
+            id,
+        )
+
+        flash(
+            "Failed to reject post.",
+            "danger"
+        )
+
+        return redirect(
+            request.referrer or url_for("admin.dashboard")
+        )
+
+    # Invalidate the author's dashboard.
+    invalidate_user_dashboard(author_id)
+
+    # Invalidate admin dashboard.
+    invalidate_admin_dashboard()
+
+    flash("Post rejected!", "success")
+
+    next_page = (
+        request.referrer
+        or url_for("admin.dashboard")
+    )
+
     return redirect(next_page)
 
 def get_page(default=1):
@@ -1313,25 +1390,74 @@ def search_tags():
 @csrf.exempt
 @login_required
 def delete(id):
+
     if not current_user.is_admin:
         flash("Access denied", "danger")
         return redirect(url_for("public.user_login"))
 
     post = Post.query.get_or_404(id)
 
+    # Capture information before deletion.
+    author_id = post.user_id
+    post_slug = post.slug
+    category_id = post.category_id
+
+    was_public = bool(
+        post.is_published
+        and post.status == "published"
+    )
+
     try:
+
         db.session.delete(post)
 
         if not safe_commit():
+
             db.session.rollback()
-            flash("Failed to delete post.", "danger")
-        else:
-            flash("Post deleted successfully.", "success")
+
+            flash(
+                "Failed to delete post.",
+                "danger"
+            )
+
+            return redirect(
+                url_for("admin.dashboard")
+            )
+
+        # Invalidate the author's dashboard.
+        invalidate_user_dashboard(author_id)
+
+        # Invalidate admin dashboard.
+        invalidate_admin_dashboard()
+
+        # Only invalidate public caches if the deleted
+        # post was publicly visible.
+        if was_public:
+
+            invalidate_all_post_caches(
+                post_slug=post_slug,
+                category_id=category_id,
+                user_id=author_id,
+            )
+
+        flash(
+            "Post deleted successfully.",
+            "success"
+        )
 
     except Exception:
+
         db.session.rollback()
-        current_app.logger.exception("Failed to delete post")
-        flash("An error occurred while deleting the post.", "danger")
+
+        current_app.logger.exception(
+            "Failed to delete post %s",
+            id,
+        )
+
+        flash(
+            "An error occurred while deleting the post.",
+            "danger"
+        )
 
     return redirect(url_for("admin.dashboard"))
 
