@@ -3027,6 +3027,19 @@ def post_detail(slug):
     ).scalar()
 
     post.views = live_views or 0
+    
+    # ==================================================
+    # LIVE LIKE COUNT
+    # Never access lazy relationships on cached posts.
+    # ==================================================
+    
+    likes_count = (
+        db.session.query(func.count(Like.id))
+        .filter(
+            Like.post_id == post.id
+        )
+        .scalar()
+    ) or 0
 
     # ==================================================
     # 4. COMMENTS AND REPLIES
@@ -3174,6 +3187,7 @@ def post_detail(slug):
         "post.html",
         post=post,
         comments=comments,
+        likes_count=likes_count,
         content_html=content_html,
         related_posts=related_posts,
         form=form,
