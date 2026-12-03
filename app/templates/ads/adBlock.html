@@ -202,15 +202,6 @@
                 {% endif %}
             </a>
         {% endif %}
-
-        <script>
-        window.addEventListener("load", function() {
-            fetch("{{ url_for('ads.track_impression', ad_id=ad.id) }}", {
-                method: "POST",
-                keepalive: true
-            });
-        });
-        </script>
     </div>
 {% endif %}
 {% endfor %}
