@@ -1,5 +1,8 @@
-from app.extensions import db
+from flask import current_app
 from sqlalchemy.exc import SQLAlchemyError
+
+from app.extensions import db
+
 
 def safe_commit():
     try:
@@ -8,7 +11,7 @@ def safe_commit():
 
     except SQLAlchemyError:
         current_app.logger.exception(
-            "Database transaction failed."
+            "Database transaction failed during commit."
         )
 
         db.session.rollback()
