@@ -31,10 +31,17 @@ def create_app():
     app = Flask(__name__,
     template_folder="templates" ) 
     app.config.from_object(Config)
-  
+
     database_url = os.getenv("DATABASE_URL", "sqlite:///blog.db")
     app.config["SQLALCHEMY_DATABASE_URI"] = database_url
-    app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024  # 16 MB
+
+    app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {
+        "pool_pre_ping": True,
+        "pool_recycle": 300,
+        "pool_timeout": 30,
+    }
+
+    app.config["MAX_CONTENT_LENGTH"] = 16 * 1024 * 1024
 
     db.init_app(app)
     login_manager.init_app(app)

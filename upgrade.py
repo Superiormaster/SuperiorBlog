@@ -3,13 +3,20 @@ from app import create_app
 from flask_migrate import upgrade
 from app.extensions import db
 from app.models import Category, Label, User
+import os
 
 app = create_app()
 
-# Admin credentials
-ADMIN_USERNAME = "Superior Master"
-ADMIN_EMAIL = "ejeziepaschal@gmail.com"
-ADMIN_PASSWORD = "Chidera@2006"
+# Admin credentials from environment variables
+ADMIN_USERNAME = os.getenv("ADMIN_USERNAME")
+ADMIN_EMAIL = os.getenv("ADMIN_EMAIL")
+ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD")
+
+if not all([ADMIN_USERNAME, ADMIN_EMAIL, ADMIN_PASSWORD]):
+    raise RuntimeError(
+        "Missing admin credentials. Set ADMIN_USERNAME, "
+        "ADMIN_EMAIL and ADMIN_PASSWORD environment variables."
+    )
 
 # Default categories
 categories = [
