@@ -165,3 +165,21 @@ class PageView(db.Model):
             "created_at",
         ),
     )
+
+class ViewCountBatch(db.Model):
+    __tablename__ = "view_count_batches"
+
+    id = db.Column(db.Integer, primary_key=True)
+
+    batch_id = db.Column(
+        db.String(36),
+        unique=True,
+        nullable=False,
+        index=True,
+    )
+
+    processed_at = db.Column(
+        db.DateTime,
+        nullable=False,
+        default=lambda: datetime.now(UTC),
+    )

@@ -10,7 +10,7 @@ from uuid import uuid4
 from app.extensions import db, login_manager, cache, csrf, mail
 from flask_login import current_user
 from flask_migrate import Migrate
-from app.models import AppSettings, Category, Post, PageView, User
+from app.models import Category, Post, User
 from app.forms import UserLoginForm
 import os, pytz
 from app.utils.db_helpers import safe_commit
@@ -18,6 +18,7 @@ from app.utils.cache_manager import (
     init_cache,
     should_update_last_seen,
     should_record_page_view,
+    should_check_daily_tokens,
     get_nav_categories,
     get_breaking_post,
 )
@@ -130,64 +131,31 @@ def create_app():
         return ""
       return value.strftime(format)
 
-    @app.before_request
-    def update_last_seen():
-        if current_user.is_authenticated and should_update_last_seen():
-            current_user.last_seen = datetime.now(UTC)
-            safe_commit()
-
     @app.context_processor
     def inject_ads():
         return dict(get_active_ads=get_active_ads)
 
     @app.before_request
-    def track_page_view():
-        # Do not track static files.
-        if request.endpoint == "static" or request.path == "/sw.js":
-            return
-    
-        # Get or create a session ID.
-        session_id = session.get("sid")
-    
-        if not session_id:
-            session_id = str(uuid4())
-            session["sid"] = session_id
-    
-        # Prevent duplicate records for the same session and path
-        # within the 24-hour cache period.
-        if not should_record_page_view(
-            session_id=session_id,
-            path=request.path,
-        ):
-            return
-    
-        try:
-            view = PageView(
-                user_id=(
-                    current_user.id
-                    if current_user.is_authenticated
-                    else None
-                ),
-                session_id=session_id,
-                path=request.path,
-                ip_address=request.remote_addr,
-            )
-    
-            db.session.add(view)
-            safe_commit()
-    
-        except Exception:
-            db.session.rollback()
-            app.logger.exception("Failed to record page view.")
-
-    @app.before_request
     def reset_daily_tokens():
-        if current_user.is_authenticated:
-            today = date.today()
-            if current_user.last_token_reset != today:
-                current_user.tokens = 5
-                current_user.last_token_reset = today
-                safe_commit()
+    
+        if not current_user.is_authenticated:
+            return
+    
+        user_id = current_user.id
+    
+        # Redis prevents repeated database checks throughout the day.
+        if not should_check_daily_tokens(user_id):
+            return
+    
+        today = datetime.now(UTC).date()
+    
+        # Database remains the source of truth.
+        if current_user.last_token_reset != today:
+    
+            current_user.tokens = 5
+            current_user.last_token_reset = today
+    
+            safe_commit()
 
     @app.context_processor
     def inject_login_form():
@@ -234,9 +202,5 @@ def create_app():
     
       # Otherwise force profile setup
       return redirect(url_for("public.profile_setup"))
-    
-    @app.context_processor
-    def inject_settings():
-      return dict(AppSettings=AppSettings)
     
     return app

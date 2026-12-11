@@ -7,9 +7,11 @@ import secrets
 import time
 import traceback
 import uuid
+import hmac
 
 import requests
 from urllib.parse import urljoin, urlparse
+from app.extensions import cache
 from requests.exceptions import ConnectionError
 from bs4 import BeautifulSoup
 from app.utils.email_verification import send_verification_email
@@ -2910,6 +2912,7 @@ def post_detail(slug):
                     Post.user_id,
                     Post.category_id,
                     Post.views,
+                    Post.like_count,
                     Post.featured_image,
                     Post.created_at,
                     Post.tribe_url,
@@ -2957,89 +2960,99 @@ def post_detail(slug):
     )
 
     # ==================================================
-    # 3. VIEW TRACKING
-    # Always execute outside the cache.
+    # 3. BATCHED VIEW TRACKING
     # ==================================================
-
+    
+    from app.utils.view_counter import (
+        record_article_view,
+        get_pending_views,
+    )
+    
     session_id = session.get("session_id")
-
+    
     if not session_id:
-
+    
         session_id = str(uuid.uuid4())
-
         session["session_id"] = session_id
-
-    ip_address = request.remote_addr
-
-    view_cutoff = (
-        datetime.now(UTC)
-        - timedelta(hours=24)
-    )
-
-    already_viewed = (
-        db.session.query(PageView.id)
-        .filter(
-            PageView.path == f"/post/{slug}",
-            PageView.session_id == session_id,
-            PageView.created_at >= view_cutoff,
+    
+    try:
+    
+        record_article_view(
+            session_id=session_id,
+            post_id=post.id,
         )
-        .first()
-    )
-
-    if not already_viewed:
-
-        db.session.add(
-            PageView(
-                user_id=getattr(
-                    current_user,
-                    "id",
-                    None,
-                ),
-                session_id=session_id,
-                path=f"/post/{slug}",
-                ip_address=ip_address,
-                created_at=datetime.now(UTC),
+    
+    except Exception:
+    
+        # Redis is unavailable.
+        # Preserve the old database tracking as a fallback.
+    
+        current_app.logger.exception(
+            "Using database fallback for article view."
+        )
+    
+        view_cutoff = datetime.now(UTC) - timedelta(hours=24)
+    
+        already_viewed = (
+            db.session.query(PageView.id)
+            .filter(
+                PageView.path == f"/post/{slug}",
+                PageView.session_id == session_id,
+                PageView.created_at >= view_cutoff,
             )
+            .first()
         )
-
-        # Atomic database increment.
-        db.session.query(Post).filter(
-            Post.id == post.id
-        ).update(
-            {
-                Post.views: func.coalesce(
-                    Post.views,
-                    0,
-                ) + 1
-            },
-            synchronize_session=False,
-        )
-
-        safe_commit()
-
-    # Retrieve the current view count independently
-    # of the cached article.
-
-    live_views = db.session.query(
-        Post.views
-    ).filter(
-        Post.id == post.id
-    ).scalar()
-
-    post.views = live_views or 0
+    
+        if not already_viewed:
+    
+            db.session.add(
+                PageView(
+                    user_id=getattr(current_user, "id", None),
+                    session_id=session_id,
+                    path=f"/post/{slug}",
+                    ip_address=request.remote_addr,
+                    created_at=datetime.now(UTC),
+                )
+            )
+    
+            db.session.query(Post).filter(
+                Post.id == post.id
+            ).update(
+                {
+                    Post.views: (
+                        db.func.coalesce(Post.views, 0) + 1
+                    )
+                },
+                synchronize_session=False,
+            )
+    
+            if safe_commit():
+              cache.delete(f"post_views:{post.id}")
+    
     
     # ==================================================
-    # LIVE LIKE COUNT
-    # Never access lazy relationships on cached posts.
+    # 4. DISPLAY VIEW COUNT
     # ==================================================
     
-    likes_count = (
-        db.session.query(func.count(Like.id))
-        .filter(
-            Like.post_id == post.id
+    def load_post_views():
+    
+        return (
+            db.session.query(Post.views)
+            .filter(Post.id == post.id)
+            .scalar()
+            or 0
         )
-        .scalar()
-    ) or 0
+    
+    
+    base_views = get_cached_value(
+        f"post_views:{post.id}",
+        timeout=60 * 60 * 2,
+        loader=load_post_views,
+    )
+    
+    pending_views = get_pending_views(post.id)
+    
+    post.views = base_views + pending_views
 
     # ==================================================
     # 4. COMMENTS AND REPLIES
@@ -3182,6 +3195,8 @@ def post_detail(slug):
     # ==================================================
     # 8. RENDER
     # ==================================================
+
+    likes_count = post.like_count or 0
 
     return render_template(
         "post.html",
@@ -3415,6 +3430,56 @@ def unsubscribe(token):
     )
 
     return redirect(url_for("public.index"))
+
+@public_bp.route(
+    "/internal/cron/flush-views",
+    methods=["GET"],
+)
+def cron_flush_views():
+
+    cron_secret = os.getenv("VIEW_CRON_SECRET")
+
+    # Never allow execution without a configured secret.
+    if not cron_secret:
+        current_app.logger.error(
+            "VIEW_CRON_SECRET is not configured."
+        )
+
+        return jsonify({
+            "status": "error",
+            "message": "Cron service is not configured.",
+        }), 503
+
+    supplied_secret = request.args.get("key", "")
+
+    if not hmac.compare_digest(
+        supplied_secret,
+        cron_secret,
+    ):
+
+        return jsonify({
+            "status": "error",
+            "message": "Unauthorized.",
+        }), 403
+
+    try:
+
+        from app.jobs.flush_views import flush_views
+
+        result = flush_views()
+
+        return jsonify(result), 200
+
+    except Exception:
+
+        current_app.logger.exception(
+            "Article view cron execution failed."
+        )
+
+        return jsonify({
+            "status": "error",
+            "message": "View processing failed.",
+        }), 500
 
 @public_bp.route("/tag/<string:slug>")
 def tag(slug):

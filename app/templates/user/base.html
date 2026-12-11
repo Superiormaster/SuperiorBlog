@@ -267,15 +267,12 @@
           <li><a href="{{ url_for('caption.caption_page') }}" class="hover:text-white"><i class="fa fa-creative-commons mr-2" aria-hidden="true"></i>
           Generate Captions</a></li>
           <li><a href="{{ url_for('public.disclaimer') }}" class="hover:text-white"><i class="fa mr-2 fa-exclamation-triangle" aria-hidden="true"></i>Disclaimer</a></li>
-          {% set settings = AppSettings.query.first() %}
-          {% if settings %}
           <li><a href="{{ url_for('public.privacy') }}" class="btn-primary btn-danger">
             <i class="fa fa-shield-alt mr-2" aria-hidden="true"></i> 
           Privacy Policy</a></li>
             <li><a href="{{ url_for('public.terms') }}" class="btn-primary btn-danger">
               <i class="fa fa-file-alt mr-2" aria-hidden="true"></i> Terms & Conditions
             </a></li>
-          {% endif %}
         </ul>
       </div>
     </div>

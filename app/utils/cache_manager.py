@@ -506,3 +506,31 @@ def invalidate_all_post_caches(
         invalidate_user_dashboard(user_id)
 
     invalidate_admin_dashboard()
+
+
+def should_check_daily_tokens(user_id):
+    """
+    Returns True only the first time a user is checked each day.
+    Uses Redis through the existing Flask cache.
+    """
+
+    today = datetime.now(UTC).date().isoformat()
+
+    key = f"daily_token_check:{user_id}:{today}"
+
+    try:
+        # Atomic: only one request per user per day gets True.
+        return cache.add(
+            key,
+            True,
+            timeout=60 * 60 * 48,
+        )
+
+    except Exception:
+        logger.exception(
+            "Daily token check cache failed for user %s",
+            user_id,
+        )
+
+        # Fail safely: check the database.
+        return True
