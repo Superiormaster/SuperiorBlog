@@ -2901,7 +2901,7 @@ def post_detail(slug):
 
     def load_article():
 
-        return (
+        article = (
             Post.query
             .options(
                 load_only(
@@ -2949,15 +2949,20 @@ def post_detail(slug):
             )
             .first_or_404()
         )
+  
+        return {
+            "post": article,
+            "likes_count": article.like_count or 0,
+        }
 
-    post = get_cached_value(
-        versioned_cache_key(
-            "post",
-            slug,
-        ),
+    article_data = get_cached_value(
+        versioned_cache_key("post", slug),
         timeout=86400,
         loader=load_article,
     )
+
+    post = article_data["post"]
+    likes_count = article_data["likes_count"]
 
     # ==================================================
     # 3. BATCHED VIEW TRACKING
@@ -3195,8 +3200,6 @@ def post_detail(slug):
     # ==================================================
     # 8. RENDER
     # ==================================================
-
-    likes_count = post.like_count or 0
 
     return render_template(
         "post.html",
