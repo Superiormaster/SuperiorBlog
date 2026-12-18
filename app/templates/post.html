@@ -15,8 +15,11 @@
 <div class="flex-col mt-16 pt-8 flex">
 <article class="shadow-md rounded p-4">
   {% if post.featured_image and post.featured_image not in post.content %}
-    <img src="{{ post.featured_image }}"
-         class="rounded w-full h-auto max-h-[400px] mb-6 object-cover">
+    <img
+          src="{{ post.featured_image }}"
+          alt="{{ post.title }}"
+          class="rounded w-full h-auto max-h-[400px] mb-6 object-cover"
+      >
   {% endif %}
   <h1 class="text-3xl md:text-4xl text-gray-900 dark:text-yellow-600 font-bold mb-2">{{ post.title }}</h1>
   <p class="text-gray-500 text-sm">Published on {{ post.created_at.strftime('%B %d, %Y') }}</p>
@@ -245,36 +248,47 @@
     <!-- Caption -->
     <div class="rounded-2xl border border-gray-700
                 bg-gray-100 dark:bg-gray-800 p-5">
-  
-      <div class="flex items-start gap-3">
-  
-        <div class="text-2xl">
-          ✍️
+    
+        <div class="flex items-start gap-3">
+    
+            <div class="text-2xl">
+                ✍️
+            </div>
+    
+            <div class="flex-1">
+    
+                <h3 class="font-bold text-gray-900 dark:text-white text-lg">
+                    Share this story
+                </h3>
+    
+                <p class="text-sm text-gray-500 dark:text-gray-400 mt-1">
+                    Create a social caption from this story.
+                </p>
+    
+                <form
+                    action="{{ url_for('caption.generate_thread_from_post', post_id=post.id) }}"
+                    method="POST"
+                >
+                    <input
+                        type="hidden"
+                        name="csrf_token"
+                        value="{{ csrf_token() }}"
+                    >
+    
+                    <button
+                        type="submit"
+                        class="inline-block mt-4 border border-yellow-500
+                               text-yellow-500 font-semibold px-5 py-2
+                               rounded-full hover:bg-yellow-500
+                               hover:text-black transition"
+                    >
+                        Generate Caption
+                    </button>
+                </form>
+    
+            </div>
         </div>
-  
-        <div class="flex-1">
-  
-          <h3 class="font-bold text-gray-900 dark:text-white text-lg">
-            Share this story
-          </h3>
-  
-          <p class="text-sm text-gray-500 dark:text-gray-400 mt-1">
-            Create a social caption from this story.
-          </p>
-  
-          <a
-            href="{{ url_for('caption.generate_thread_from_post', post_id=post.id) }}"
-            class="inline-block mt-4 border border-yellow-500
-                   text-yellow-500 font-semibold px-5 py-2
-                   rounded-full hover:bg-yellow-500
-                   hover:text-black transition"
-          >
-            Generate Caption
-          </a>
-  
-        </div>
-      </div>
-  
+    
     </div>
   
   </div>

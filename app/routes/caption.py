@@ -51,26 +51,41 @@ def caption_page():
             }
     return render_template('tools/caption.html', form=form, captions=captions, datetime=datetime, allowed_tones=ALLOWED_TONES, snippet=snippet)
 
-@caption_bp.route('/generate-thread/<int:post_id>')
+@caption_bp.route(
+  '/generate-thread/<int:post_id>',
+  methods=['POST'],
+)
 def generate_thread_from_post(post_id):
 
-    post = Post.query.get_or_404(post_id)
+    post = Post.query.filter(
+        Post.id == post_id,
+        Post.is_published.is_(True),
+        Post.status == "published"
+    ).first_or_404()
 
-    soup = BeautifulSoup(post.content, "html.parser")
+    soup = BeautifulSoup(post.content or "", "html.parser")
     clean_text = soup.get_text()
 
-    # Collect first 500 characters
-    content_snippet = re.sub(r'\s+', ' ', clean_text).strip()[:500]
+    content_snippet = re.sub(
+        r'\s+',
+        ' ',
+        clean_text
+    ).strip()[:500]
 
-    if not content_snippet.strip():
+    if not content_snippet:
         return "Post has no content", 400
 
-    return redirect(
+    response = redirect(
         url_for(
             'caption.caption_page',
-            snippet=urllib.parse.quote(content_snippet)
-        )
+            snippet=content_snippet
+        ),
+        code=302
     )
+
+    response.headers["X-Robots-Tag"] = "noindex, nofollow"
+
+    return response
 
 @caption_bp.route("/captions/history")
 @login_required

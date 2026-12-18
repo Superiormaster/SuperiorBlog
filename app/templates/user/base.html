@@ -14,6 +14,11 @@
     <meta property="og:title" content="{{ post.title }}">
     <meta property="og:description"
           content="{{ post.meta_description if post.meta_description else post.content[:150] }}">
+
+    <link
+      rel="canonical"
+      href="https://www.superiornews.app{{ url_for('public.post_detail', slug=post.slug) }}"
+    >
   
     {% if post.featured_image %}
       <meta property="og:image" content="{{ post.featured_image }}">
@@ -23,7 +28,10 @@
       <meta name="twitter:image" content="https://www.superiornews.app/static/New.png">
     {% endif %}
   
-    <meta property="og:url" content="{{ request.url }}">
+    <meta
+        property="og:url"
+        content="https://www.superiornews.app{{ url_for('public.post_detail', slug=post.slug) }}"
+    >
     <meta name="twitter:card" content="summary_large_image">
     <meta name="twitter:title" content="{{ post.title }}">
     <meta name="twitter:description"
@@ -51,6 +59,9 @@
     <meta property="og:description"
           content="Get the latest Nigerian and world news, politics, sports, business, technology, entertainment and more from Superior News.">
     <meta property="og:type" content="website">
+  {% endif %}
+  {% if request.endpoint == 'caption.caption_page' %}
+      <meta name="robots" content="noindex,follow">
   {% endif %}
 
   <meta property="og:site_name" content="SuperiorNews">
