@@ -26,6 +26,67 @@
   <p class="text-sm text-gray-400 mb-8">
     By <b>{{ post.author.username }}</b>
   </p>
+  
+  <!-- TRIBE CROSS-PROMOTION -->
+<section
+    aria-label="Discover Tribe"
+    class="my-6 overflow-hidden rounded-2xl border border-yellow-500/30
+           dark:bg-gray-950 text-white shadow-md"
+>
+    <div class="flex flex-col gap-4 p-4 sm:flex-row sm:items-center sm:p-5">
+
+        <!-- Tribe branding -->
+        <div class="flex h-14 w-14 shrink-0 items-center justify-center
+                    rounded-xl bg-gray-200 dark:bg-gray-800 border border-yellow-500/30">
+
+            <span class="text-3xl font-black text-indigo-600">T</span>
+
+        </div>
+
+        <!-- Promotion content -->
+        <div class="min-w-0 flex-1">
+
+            <span class="text-xs font-extrabold uppercase tracking-widest
+                         text-gray-900 dark:text-yellow-400">
+                Discover Tribe
+            </span>
+
+            <h2 class="mt-1 text-lg font-extrabold dark:text-white text-gray-800 sm:text-xl">
+                Find your people. Find your Tribe.
+            </h2>
+
+            <p class="mt-2 text-sm leading-relaxed text-gray-500 dark:text-gray-300">
+                Connect with people, share videos and reels, send messages,
+                participate in sports challenges and discover new experiences.
+            </p>
+
+            <p class="mt-2 text-xs text-gray-400">
+                A platform by Superior Master Int'l.
+            </p>
+
+        </div>
+
+        <!-- CTA -->
+        <div class="shrink-0">
+
+            <a
+                href="https://tribe-app.app/"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="inline-flex w-full items-center justify-center gap-2
+                       rounded-full bg-yellow-600 px-5 py-3
+                       text-sm font-extrabold text-gray-950
+                       transition hover:bg-yellow-300 sm:w-auto"
+            >
+                Explore Tribe
+                <i class="fas fa-arrow-right" aria-hidden="true"></i>
+            </a>
+
+        </div>
+
+    </div>
+</section>
+<!-- END TRIBE CROSS-PROMOTION -->
 
   <div class="prose article-content post-content max-w-3xl w-full mx-auto dark:prose-invert px-1 break-words">
     {{ content_html | safe }}
